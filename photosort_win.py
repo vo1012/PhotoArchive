@@ -79,7 +79,7 @@ warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
 # blanket ignore of all warnings, so any other future PIL/library warning still surfaces.
 warnings.filterwarnings("ignore", message="Palette images with Transparency.*", category=UserWarning)
 
-__version__ = "0.6.18"          # версия ПРОГРАММЫ (тег/релиз, см. RELEASING.md) -- НЕ путать
+__version__ = "0.6.19"          # версия ПРОГРАММЫ (тег/релиз, см. RELEASING.md) -- НЕ путать
                                  # с RULES_VERSION ниже (та про совместимость архива, а не exe)
 RULES_VERSION = "2026-09-19"   # дата последнего изменения бизнес-правил -- см. RULES.md;
                                 # менять руками при изменении логики раскладки/дедупа/дат
@@ -2454,10 +2454,37 @@ def is_dump_segment(name: str, *, dump_names=None, dump_prefixes=None) -> bool:
     return False
 
 
+def _normalize_name_item(item):
+    """Один элемент пользовательского списка имён (photoarchive_config.yaml) -> строка в том
+    виде, как её записал пользователь, либо None, если элемент непригоден и должен быть
+    отброшен (см. _clean_str_set()).
+
+    Спецслучай -- живой баг-репорт 2026-11-29 («указал в конфиге, что всё на D: по датам —
+    не сработало»): YAML-поток `[D:]` БЕЗ кавычек -- это НЕ строка "D:", а пара
+    ключ:значение {'D': None} (двоеточие в flow-контексте -- индикатор отображения).
+    Ровно так выглядел пример в photoarchive_config.yaml.example/README/шаблоне
+    («...например [D:]...»), и скопировавший его пользователь получал молча неработающую
+    настройку: элемент-словарь отбрасывался как не-строка, source_bydate_only оставался
+    False. Восстанавливаем именно эту однозначную форму -- словарь ИЗ ОДНОЙ пары со
+    значением None -> ключ ВМЕСТЕ С ДВОЕТОЧИЕМ: YAML съедает само двоеточие как разделитель,
+    так что '{'D': None}' -- это записанное пользователем "D:". Произвольные структуры НЕ
+    разворачиваем (billion-laughs, см. _clean_str_set())."""
+    if isinstance(item, dict) and len(item) == 1:
+        key, value = next(iter(item.items()))
+        if value is None and isinstance(key, str):
+            return key + ":"
+    return item if isinstance(item, str) else None
+
+
 def _clean_str_set(items) -> set:
     """Нормализует пользовательский список из photoarchive_config.yaml в множество строк
     в нижнем регистре -- элементы, которые НЕ являются строкой (в частности, вложенный
-    список/словарь), молча отбрасываются, а не приводятся через str().
+    список/словарь), молча отбрасываются, а не приводятся через str(). Исключение --
+    однозначная YAML-форма `[D:]` без кавычек, см. _normalize_name_item().
+
+    Одиночная строка вместо списка (`extra_dump_segment_names: "D:"`) понимается как
+    список из одного элемента -- раньше она итерировалась ПОСИМВОЛЬНО ("D:" -> {'d', ':'}),
+    то есть тоже молча не работала.
 
     Причина именно отбрасывать, а не str()-ить что попало: YAML-якоря/алиасы (`&a`/`*a`)
     позволяют СЖАТО описать экспоненциально большую вложенную структуру ("billion laughs") --
@@ -2466,8 +2493,30 @@ def _clean_str_set(items) -> set:
     разворачивает её ЦЕЛИКОМ в строку. Крошечный (несколько сотен байт) файл конфига с
     десятком уровней вложенности разворачивался в этой функции в сотни МБ строк и держал
     Config(...) занятым ~15 секунд -- найдено адверсариальным тестированием, не гипотетически.
-    Обычный корректный конфиг (список строк) этот фильтр не меняет никак."""
-    return {item.strip().lower() for item in (items or []) if isinstance(item, str)}
+    Обычный корректный конфиг (список строк) этот фильтр не меняет никак.
+
+    load_yaml_config() дополнительно предупреждает о реально отброшенных элементах -- после
+    баг-репорта 2026-11-29 молчаливое отбрасывание не должно оставаться единственным
+    каналом информирования пользователя."""
+    if isinstance(items, str):
+        items = [items]
+    result = set()
+    for item in (items or []):
+        name = _normalize_name_item(item)
+        if name is not None:
+            result.add(name.strip().lower())
+    return result
+
+
+# Ключи photoarchive_config.yaml, которые Config.__post_init__() прогоняет через
+# _clean_str_set(): load_yaml_config() предупреждает по ним об элементах, которые молча
+# будут отброшены (живой баг-репорт 2026-11-29 -- `extra_dump_segment_names: [D:]` без
+# кавычек не работал и не оставлял ни одной подсказки).
+CONFIG_NAME_LIST_KEYS = (
+    "default_exclude_dirs", "extra_exclude_dirs",
+    "dump_segment_names", "extra_dump_segment_names",
+    "dump_segment_prefixes", "extra_dump_segment_prefixes",
+)
 
 
 @dataclass
@@ -11802,11 +11851,13 @@ DEFAULT_CONFIG_YAML_TEMPLATE = """\
                                 # Отдельно: запись вида "D:" (буква диска + двоеточие, БЕЗ
                                 # обратного слэша) значит не имя папки, а "весь этот диск
                                 # целиком -- по датам, без поиска альбомов вообще", если SOURCE
-                                # указывает на этот диск -- например [D:] раскладывает ЛЮБОЙ
+                                # указывает на этот диск -- например ["D:"] раскладывает ЛЮБОЙ
                                 # SOURCE на диске D: по датам без переименования и без
-                                # перечисления папок верхнего уровня. Реальная папка не может
-                                # называться буквально "D:" (двоеточие запрещено Windows в
-                                # имени файла/папки), коллизия с папкой "D" исключена.
+                                # перечисления папок верхнего уровня. КАВЫЧКИ ОБЯЗАТЕЛЬНЫ: без
+                                # них YAML прочитает D: как пару ключ:значение, элемент будет
+                                # отброшен, и настройка молча не сработает. Реальная папка не
+                                # может называться буквально "D:" (двоеточие запрещено Windows
+                                # в имени файла/папки), коллизия с папкой "D" исключена.
 # dump_segment_prefixes: [whatsapp, telegram]
                                 # редактируемый список ПРЕФИКСОВ имени папки (без учёта
                                 # регистра) -- совпадает по смыслу с dump_segment_names, но
@@ -12006,6 +12057,29 @@ def _ensure_config_yaml_exists(path: str, log=print) -> None:
             f"работаем на встроенных значениях по умолчанию")
 
 
+def _warn_unusable_name_list_items(key: str, value, path: str, log) -> None:
+    """Предупреждает о элементах списка имён, которые _clean_str_set() молча отбросит.
+    До баг-репорта 2026-11-29 такая настройка просто не работала без единого следа в логе
+    (YAML `[D:]` без кавычек -> [{'D': None}] -> пустой набор меток дисков).
+
+    Сами непригодные элементы НЕ печатаем: repr() глубоко вложенной алиасной структуры --
+    ровно та billion-laughs-ловушка, которую обходит _clean_str_set(). Печатаем только их
+    количество и действие, а не содержимое.
+    """
+    if isinstance(value, str):
+        # Одиночная строка -- _clean_str_set() сам понимает её как список из одного элемента.
+        return
+    if not isinstance(value, (list, tuple)):
+        log(f"ВНИМАНИЕ: {key} в {path} должен быть списком, получено {type(value).__name__} "
+            f"-- настройка проигнорирована (см. photoarchive_config.yaml.example)")
+        return
+    dropped = sum(1 for item in value if _normalize_name_item(item) is None)
+    if dropped:
+        log(f"ВНИМАНИЕ: в списке {key} ({path}) {dropped} элемент(ов) не являются строками "
+            f"и будут проигнорированы. Если это значение со двоеточием (например, метка "
+            f"диска D:), возьмите его в кавычки: [\"D:\"]")
+
+
 def load_yaml_config(path: str, log=print) -> dict:
     """Необязательный файл с расширенными настройками (см. photoarchive_config.yaml.example) --
     единственный способ поменять их без правки photosort.py. CLI/интерактивный ввод
@@ -12026,6 +12100,9 @@ def load_yaml_config(path: str, log=print) -> dict:
     if unknown:
         log(f"ВНИМАНИЕ: ключи {', '.join(sorted(unknown))} в {path} не настраиваются через "
             f"YAML (проигнорированы) -- см. photoarchive_config.yaml.example")
+    for key in CONFIG_NAME_LIST_KEYS:
+        if key in data:
+            _warn_unusable_name_list_items(key, data[key], path, log)
     return {k: v for k, v in data.items() if k in CONFIG_YAML_FIELDS}
 
 
