@@ -6,6 +6,7 @@
 убрано). Если путь не отравлен -- он целиком зеркалится в Albums\\, и каждая папка на нём это
 свой отдельный альбом (см. RULES.md)."""
 import pytest
+import yaml
 
 import photosort_win as m
 
@@ -248,3 +249,79 @@ class TestBydateOnlyDrive:
         # взвестись просто от присутствия "D:" где-то в конфиге -- он завязан на букву диска
         # ИМЕННО этого source, не на факт наличия записи в списке.
         assert cfg.source_bydate_only is False
+
+
+def _write_config(tmp_path, text: str) -> str:
+    p = tmp_path / "photoarchive_config.yaml"
+    p.write_text(text, encoding="utf-8")
+    return str(p)
+
+
+class TestBydateOnlyDriveYamlForm:
+    """Живой баг-репорт 2026-11-29: в photoarchive_config.yaml была ровно та запись, которую
+    показывает пример файла настроек и README -- `extra_dump_segment_names: [D:]` БЕЗ
+    кавычек. PyYAML читает это как [{'D': None}] (пара ключ:значение), элемент отбрасывался
+    как не-строка, source_bydate_only оставался False, и прогон молча шёл обычным порядком:
+    альбомы оставались альбомами. Тесты ниже фиксируют реальную YAML-форму, а не только
+    программный `extra_dump_segment_names=["D:", ...]`, как было раньше -- поэтому баг и не
+    ловился."""
+
+    @pytest.mark.parametrize("yaml_text", [
+        "extra_dump_segment_names: [D:]\n",
+        "extra_dump_segment_names:\n  - D:\n",
+        "extra_dump_segment_names: [D:, YandexDisk]\n",
+        "extra_dump_segment_names:\n  - D:\n  - YandexDisk\n",
+    ])
+    def test_documented_unquoted_form_enables_bydate_only(self, yaml_text):
+        value = yaml.safe_load(yaml_text)["extra_dump_segment_names"]
+        names, drives = m._split_drive_markers(m._clean_str_set(value))
+        assert drives == frozenset({"d:"})
+        assert m._source_drive_is_bydate_only("D:" + "\\", drives) is True
+        # Остальные (настоящие) имена в том же списке не должны пострадать.
+        assert "d:" not in names
+
+    @pytest.mark.parametrize("yaml_text", [
+        'extra_dump_segment_names: ["D:"]\n',
+        "extra_dump_segment_names: ['D:']\n",
+        'extra_dump_segment_names: "D:"\n',  # одиночная строка вместо списка
+    ])
+    def test_quoted_and_scalar_forms_still_work(self, yaml_text):
+        value = yaml.safe_load(yaml_text)["extra_dump_segment_names"]
+        _names, drives = m._split_drive_markers(m._clean_str_set(value))
+        assert drives == frozenset({"d:"})
+
+    def test_config_wiring_from_unquoted_yaml(self, tmp_path):
+        # Сквозь Config, а не только через чистые функции -- проверяет именно ту проводку,
+        # которую пользователь получит из своего файла настроек.
+        parsed = yaml.safe_load("extra_dump_segment_names: [D:]  # комментарий\n")
+        source, target = tmp_path / "src", tmp_path / "tgt"
+        source.mkdir()
+        cfg = m.Config(source=str(source), target=str(target), **parsed)
+        assert cfg.bydate_only_drives == frozenset({"d:"})
+        assert "d:" not in cfg.dump_segment_names_lower
+        assert m._source_drive_is_bydate_only("D:" + "\\", cfg.bydate_only_drives) is True
+
+    def test_load_yaml_config_does_not_warn_about_documented_form(self, tmp_path):
+        warnings = []
+        m.load_yaml_config(_write_config(tmp_path, "extra_dump_segment_names: [D:]\n"),
+                           log=warnings.append)
+        assert not any("extra_dump_segment_names" in w for w in warnings)
+
+    def test_load_yaml_config_warns_about_really_unusable_item(self, tmp_path):
+        # `[D: foo]` -- YAML-пара {'D': 'foo'}, не приводится к строке; раньше молча терялось.
+        warnings = []
+        m.load_yaml_config(
+            _write_config(tmp_path, "extra_dump_segment_names: [D: foo, YandexDisk]\n"),
+            log=warnings.append)
+        assert any("extra_dump_segment_names" in w and "кавычки" in w for w in warnings)
+
+    def test_load_yaml_config_warns_when_value_is_not_a_list(self, tmp_path):
+        warnings = []
+        m.load_yaml_config(
+            _write_config(tmp_path, "extra_dump_segment_names: {YandexDisk: null}\n"),
+            log=warnings.append)
+        assert any("extra_dump_segment_names" in w and "списком" in w for w in warnings)
+
+    def test_clean_str_set_scalar_string_not_iterated_char_by_char(self):
+        # Раньше "D:" как одиночная строка (не список) итерировалась посимвольно -> {'d', ':'}.
+        assert m._clean_str_set("D:") == {"d:"}
