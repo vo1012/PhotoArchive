@@ -403,3 +403,192 @@ def test_dry_run_does_not_copy_dvd_files(tmp_path):
     # папки, а что реального содержимого DVD-диска в ней нет.
     assert not (target / "Albums" / "Disc1").exists()
     assert stats["dvd_units_copied"][0]["name"] == "Disc1"  # решение "новый" всё равно посчитано (для превью)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-03, аудит D:/ -> D:/__PhotoArchive__: реестр dvd_units -- НЕ доказательство
+# наличия юнита в архиве. Пользователь может вручную удалить папку/часть файлов после
+# сборки; следующий прогон обязан скопировать диск заново, а не писать "уже в архиве".
+# ---------------------------------------------------------------------------
+
+def _build_disc_archive(tmp_path, payload=b"v" * 200):
+    source = tmp_path / "source"
+    _make_disc(source, "Disc1", payload=payload)
+    target = tmp_path / "target"
+    target.mkdir()
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    cfg = m.Config(source=str(source), target=str(target), dry_run=False, sample_limit=0,
+                    workdir=str(workdir))
+    stats1, *_ = _run(cfg)
+    return source, target, workdir, cfg, stats1
+
+
+def test_manifest_written_for_copied_dvd_unit(tmp_path):
+    _source, target, _workdir, _cfg, stats1 = _build_disc_archive(tmp_path)
+    assert stats1["dvd_units_copied"][0]["n_files"] == 2
+
+    import sqlite3
+    cache_db = target / "__служебные_файлы" / "archive_cache.db"
+    with sqlite3.connect(cache_db) as _c:
+        rows = _c.execute(
+            "SELECT rel_path, size, sha256 FROM dvd_unit_files").fetchall()
+    assert sorted(r[0] for r in rows) == ["VIDEO_TS.IFO", "VTS_01_0.VOB"]
+    assert all(r[1] and r[2] for r in rows)
+
+
+def test_deleted_dvd_unit_folder_is_recopied_next_run(tmp_path):
+    """Главный кейс аудита: папка юнита удалена вручную, реестр остался. Раньше следующий
+    прогон молчал "уже в архиве"; теперь -- проверка по диску, копирование заново."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    dest = target / "Albums" / "Disc1" / "VIDEO_TS"
+    assert dest.is_dir()
+    import shutil
+    shutil.rmtree(target / "Albums" / "Disc1")
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_skipped_duplicate"] == []
+    assert stats2["dvd_units_copied"][0]["name"] == "Disc1"
+    assert stats2["dvd_units_stale_registry"]
+    assert sorted(p.name for p in dest.iterdir()) == ["VIDEO_TS.IFO", "VTS_01_0.VOB"]
+
+    import sqlite3
+    cache_db = target / "__служебные_файлы" / "archive_cache.db"
+    with sqlite3.connect(cache_db) as _c:
+        assert _c.execute("SELECT count(*) FROM dvd_units").fetchone()[0] == 1
+        assert _c.execute("SELECT dest_path FROM dvd_units").fetchone()[0] == str(dest)
+
+
+def test_deleted_single_vob_invalidates_unit_and_recopies_whole(tmp_path):
+    """Частичное ручное удаление (один VOB) -- юнит неделим, копируется целиком заново.
+    Старая неполная папка остаётся (append-only), новый юнит получает суффикс "(2)"."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    old_dest = target / "Albums" / "Disc1" / "VIDEO_TS"
+    (old_dest / "VTS_01_0.VOB").unlink()
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_skipped_duplicate"] == []
+    assert stats2["dvd_units_stale_registry"]
+    new_dest = target / "Albums" / "Disc1" / "VIDEO_TS (2)"
+    assert stats2["dvd_units_copied"][0]["dest_path"] == str(new_dest)
+    assert sorted(p.name for p in new_dest.iterdir()) == ["VIDEO_TS.IFO", "VTS_01_0.VOB"]
+
+
+def test_legacy_registry_row_without_manifest_is_verified_by_count_and_size(tmp_path):
+    """Записи старых версий (до dvd_unit_files) -- без манифеста. Проверка хотя бы по
+    количеству/объёму файлов: удаление одного файла обязано инвалидировать запись."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    import sqlite3
+    cache_db = target / "__служебные_файлы" / "archive_cache.db"
+    with sqlite3.connect(cache_db) as _c:
+        _c.execute("DELETE FROM dvd_unit_files")
+        _c.commit()
+    (target / "Albums" / "Disc1" / "VIDEO_TS" / "VTS_01_0.VOB").unlink()
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_skipped_duplicate"] == []
+    assert stats2["dvd_units_stale_registry"]
+    assert stats2["dvd_units_copied"]
+
+
+# ---------------------------------------------------------------------------
+# Раунд 245 (2026-12-03): реестр самовосстанавливается по диску, а легаси-записи
+# не инвалидируются лишними файлами.
+# ---------------------------------------------------------------------------
+
+def test_moved_dvd_unit_folder_is_found_and_persisted(tmp_path):
+    """245-1: папку юнита переименовали вручную. Прогон 2 находит её сканом (stale=1,
+    skipped=1, копии нет) и ОБЯЗАН записать обратно в реестр; иначе прогон 3 (таблица
+    непуста -> ранний return скана) скопировал бы диск заново."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    old = target / "Albums" / "Disc1"
+    new = target / "Albums" / "Disc1_renamed"
+    old.rename(new)
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_copied"] == []
+    assert stats2["dvd_units_skipped_duplicate"][0]["name"] == "Disc1"
+    # 246-1: перемещённый юнит найден сканом -- это ВОССТАНОВЛЕННАЯ запись, а не
+    # «отсутствующая, будет скопирована заново» (summary не должен врать).
+    assert stats2["dvd_units_repaired_registry"]
+    assert "dvd_units_stale_registry" not in stats2
+
+    import sqlite3
+    cache_db = target / "__служебные_файлы" / "archive_cache.db"
+    with sqlite3.connect(cache_db) as _c:
+        assert _c.execute("SELECT dest_path FROM dvd_units").fetchone()[0] == str(new / "VIDEO_TS")
+
+    summary = (target / "__служебные_файлы" / "logs" / "summary.txt").read_text(encoding="utf-8")
+    assert "восстановлены сканированием архива" in summary
+    # 247-1: причина нейтральна -- восстановление бывает не только из-за перемещения папки.
+    assert "юнит найден на диске" in summary
+    assert "перемещена/переименована" not in summary
+    assert "НЕ заархивированными" not in summary
+
+    stats3, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats3["dvd_units_copied"] == []
+    assert stats3["dvd_units_skipped_duplicate"][0]["name"] == "Disc1"
+    assert not (target / "Albums" / "Disc1").exists()  # второй копии не появилось
+
+
+def test_emptied_registry_is_repersisted_from_disk(tmp_path):
+    """245-1: таблица dvd_units опустела (например, удалён .db / переехал весь архив).
+    Скан Фазы 1 нашёл юнит -- его надо записать обратно, иначе SHA всех VOB пересчитываются
+    каждый прогон."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    import sqlite3
+    cache_db = target / "__служебные_файлы" / "archive_cache.db"
+    with sqlite3.connect(cache_db) as _c:
+        _c.execute("DELETE FROM dvd_units")
+        _c.execute("DELETE FROM dvd_unit_files")
+        _c.commit()
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_copied"] == []
+    assert stats2["dvd_units_skipped_duplicate"][0]["name"] == "Disc1"
+    with sqlite3.connect(cache_db) as _c:
+        assert _c.execute("SELECT count(*) FROM dvd_units").fetchone()[0] == 1
+        assert _c.execute("SELECT count(*) FROM dvd_unit_files").fetchone()[0] == 2
+
+    stats3, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats3["dvd_units_copied"] == []
+    assert stats3["dvd_units_skipped_duplicate"][0]["name"] == "Disc1"
+
+
+def test_registry_read_error_falls_back_to_disk_scan(tmp_path, monkeypatch):
+    """245-1: транзиентный сбой чтения реестра не должен приводить к пустому реестру и
+    массовому повторному копированию -- фолбэк на скан диска."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    monkeypatch.setattr(m, "_load_verified_dvd_unit_registry", lambda conn, log=print: ({}, [], False))
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_copied"] == []
+    assert stats2["dvd_units_skipped_duplicate"][0]["name"] == "Disc1"
+
+
+def test_legacy_row_tolerates_extra_file_in_unit_folder(tmp_path):
+    """245-3: запись старой версии (без манифеста) проверяется по количеству/объёму.
+    Лишний файл (Thumbs.db) -- не повод копировать юнит заново; манифест дописывается."""
+    source, target, workdir, cfg, _stats1 = _build_disc_archive(tmp_path)
+    import sqlite3
+    cache_db = target / "__служебные_файлы" / "archive_cache.db"
+    with sqlite3.connect(cache_db) as _c:
+        _c.execute("DELETE FROM dvd_unit_files")
+        _c.commit()
+    (target / "Albums" / "Disc1" / "VIDEO_TS" / "Thumbs.db").write_bytes(b"x" * 1234)
+
+    stats2, *_ = _run(m.Config(source=str(source), target=str(target), dry_run=False,
+                                sample_limit=0, workdir=str(workdir)))
+    assert stats2["dvd_units_copied"] == []
+    assert stats2["dvd_units_skipped_duplicate"][0]["name"] == "Disc1"
+    assert "dvd_units_stale_registry" not in stats2
+    with sqlite3.connect(cache_db) as _c:
+        assert _c.execute("SELECT count(*) FROM dvd_unit_files").fetchone()[0] == 3

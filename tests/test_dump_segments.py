@@ -325,3 +325,33 @@ class TestBydateOnlyDriveYamlForm:
     def test_clean_str_set_scalar_string_not_iterated_char_by_char(self):
         # Раньше "D:" как одиночная строка (не список) итерировалась посимвольно -> {'d', ':'}.
         assert m._clean_str_set("D:") == {"d:"}
+
+    def test_non_list_mapping_is_ignored_entirely(self, tmp_path):
+        """244-3: значение целиком dict раньше итерировалось по КЛЮЧАМ (настройка тайно
+        применялась), хотя предупреждение обещало «проигнорирована». Теперь -- пусто."""
+        value = yaml.safe_load("extra_dump_segment_names: {D: null}\n")[
+            "extra_dump_segment_names"]
+        assert m._clean_str_set(value) == set()
+        warnings = []
+        m.load_yaml_config(
+            _write_config(tmp_path, "extra_dump_segment_names: {D: null}\n"),
+            log=warnings.append)
+        assert any("списком" in w for w in warnings)
+        source, target = tmp_path / "src2", tmp_path / "tgt2"
+        source.mkdir()
+        cfg = m.Config(source=str(source), target=str(target),
+                       extra_dump_segment_names=value)
+        assert "d" not in cfg.dump_segment_names_lower
+        assert cfg.bydate_only_drives == frozenset()
+
+    def test_non_list_scalar_does_not_raise_type_error(self, tmp_path):
+        """244-3: int вместо списка раньше ронял Config() TypeError'ом после предупреждения
+        «настройка проигнорирована». Теперь действительно игнорируется."""
+        value = yaml.safe_load("extra_dump_segment_names: 5\n")[
+            "extra_dump_segment_names"]
+        assert m._clean_str_set(value) == set()
+        source, target = tmp_path / "src3", tmp_path / "tgt3"
+        source.mkdir()
+        cfg = m.Config(source=str(source), target=str(target),
+                       extra_dump_segment_names=value)  # не должно бросать
+        assert cfg.bydate_only_drives == frozenset()
