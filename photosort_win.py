@@ -79,9 +79,9 @@ warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
 # blanket ignore of all warnings, so any other future PIL/library warning still surfaces.
 warnings.filterwarnings("ignore", message="Palette images with Transparency.*", category=UserWarning)
 
-__version__ = "0.6.19"          # версия ПРОГРАММЫ (тег/релиз, см. RELEASING.md) -- НЕ путать
+__version__ = "0.6.20"          # версия ПРОГРАММЫ (тег/релиз, см. RELEASING.md) -- НЕ путать
                                  # с RULES_VERSION ниже (та про совместимость архива, а не exe)
-RULES_VERSION = "2026-09-19"   # дата последнего изменения бизнес-правил -- см. RULES.md;
+RULES_VERSION = "2026-12-03"   # дата последнего изменения бизнес-правил -- см. RULES.md;
                                 # менять руками при изменении логики раскладки/дедупа/дат
 __copyright__ = "© 2026 Vladimir Oleynikov"  # держим строку короткой и везде идентичной
                                               # LICENSE, а не только там, куда мало кто
@@ -2486,6 +2486,10 @@ def _clean_str_set(items) -> set:
     список из одного элемента -- раньше она итерировалась ПОСИМВОЛЬНО ("D:" -> {'d', ':'}),
     то есть тоже молча не работала.
 
+    Значение целиком НЕ строка/список (dict/int/date/None/...) игнорируется как пустое
+    множество (244-3): раньше dict отдавал ключи (применялся с другим смыслом), а int ронял
+    `TypeError`, хотя предупреждение обещало «настройка проигнорирована».
+
     Причина именно отбрасывать, а не str()-ить что попало: YAML-якоря/алиасы (`&a`/`*a`)
     позволяют СЖАТО описать экспоненциально большую вложенную структуру ("billion laughs") --
     yaml.safe_load() сам по себе парсит такой файл мгновенно (алиасы -- это просто ссылки на
@@ -2500,8 +2504,15 @@ def _clean_str_set(items) -> set:
     каналом информирования пользователя."""
     if isinstance(items, str):
         items = [items]
+    elif not isinstance(items, (list, tuple)):
+        # 2026-12-03, 244-3: значение целиком НЕ список (dict/int/date/None/...) -- не
+        # итерируем его вовсе. Раньше dict отдавал КЛЮЧИ (настройка применялась с другим
+        # смыслом), а int роняла Config TypeError'ом -- при этом предупреждение
+        # _warn_unusable_name_list_items() обещало «настройка проигнорирована». Теперь это
+        # правда: некорректное значение игнорируется целиком.
+        return set()
     result = set()
-    for item in (items or []):
+    for item in items:
         name = _normalize_name_item(item)
         if name is not None:
             result.add(name.strip().lower())
@@ -2930,6 +2941,22 @@ CREATE TABLE IF NOT EXISTS dvd_units (
     n_files INTEGER,
     total_bytes INTEGER,
     created_at TEXT
+);
+
+-- 2026-12-03 (аудит D:/ -> D:/__PhotoArchive__): манифест файлов каждого DVD-юнита. Запись
+-- в dvd_units сама по себе -- НЕ доказательство, что юнит реально лежит в архиве: пользователь
+-- может вручную удалить папку/часть файлов, а реестр останется и заставит следующий прогон
+-- пропустить диск как "уже в архиве" (реальный случай: 8 из 9 записей вели на несуществующие
+-- папки ByDate, ~34 ГБ видео не копировалось). Теперь при каждом прогоне реестр сверяется с
+-- диском: все файлы манифеста должны существовать с теми же размерами. Строки старых версий
+-- (манифеста ещё нет) проверяются по n_files/total_bytes -- как минимум по именам/размерам,
+-- без перехеширования гигабайтов VOB на каждом прогоне.
+CREATE TABLE IF NOT EXISTS dvd_unit_files (
+    fingerprint TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT,
+    PRIMARY KEY (fingerprint, rel_path)
 );
 
 -- 2026-09-04, по прямой просьбе пользователя (многочасовая сборка, прерванная под конец:
@@ -3602,7 +3629,11 @@ def classify_source_file_type(path: str, cfg) -> str:
     затрат. Единственный вызывающий код в реальном обходе -- SourceWalker._walk_dir()'s
     _file_type_cache (см. её докстрин) -- гарантирует, что этот subprocess-вызов происходит
     РОВНО один раз на файл, несмотря на то, что тип файла в обходе читается несколько раз
-    подряд (preview-счётчик папки, сортировка sibling-пар, реальный диспетчер)."""
+    подряд (preview-счётчик папки, сортировка sibling-пар, реальный диспетчер).
+
+    2026-12-03: файлы БЕЗ расширения классифицируются по содержимому (_sniff_media_kind()) без
+    всякого флага -- см. аудит D:\\ -> D:\\__PhotoArchive__ (реальный MP4 484 МБ с именем
+    `temp_video` молча пропускался)."""
     t = file_type(path)
     if t != "other":
         return t
@@ -3613,6 +3644,14 @@ def classify_source_file_type(path: str, cfg) -> str:
     elif ext == "raw" and getattr(cfg, "probe_raw_as_photo", False):
         if _raw_ext_has_camera_exif(path):
             return "raw"
+    elif ext == "":
+        # 2026-12-03 (аудит): медиа без расширения -- по содержимому, БЕЗ отдельного флага.
+        # Отсутствие расширения не может быть причиной пропуска настоящего фото/видео.
+        # "audio"/"archive"/"other" остаются "other": аудио конвейер пока не архивирует,
+        # а расширения-не-архива по расширению определять по-прежнему не нужно.
+        kind = _sniff_media_kind(path)
+        if kind in ("image", "video"):
+            return kind
     return t
 
 
@@ -3683,7 +3722,8 @@ def sniff_signature(path: str):
         return None
     if len(head) >= 12 and head[4:8] == b"ftyp":
         brand = head[8:12]
-        if brand in (b"heic", b"heix", b"heim", b"heis", b"mif1", b"msf1", b"hevc", b"hevx"):
+        if brand in (b"heic", b"heix", b"heim", b"heis", b"mif1", b"msf1", b"hevc", b"hevx",
+                     b"avif"):  # 245-6: AVIF -- тоже фото (0.6.18 добавил его в IMAGE_EXTS)
             return "image"
         return "video"  # остальные ftyp-бренды (isom/mp42/qt  /M4V ...) -- видео-контейнеры
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
@@ -3692,6 +3732,90 @@ def sniff_signature(path: str):
         if head.startswith(sig):
             return kind
     return None
+
+
+# 2026-12-03 (аудит D:\ -> D:\__PhotoArchive__): медиа БЕЗ расширения раньше молча терялось --
+# file_type() возвращал "other", и файл не попадал в конвейер вообще. Реальный случай: семейное
+# видео 484 МБ (MP4, ftypisom/3gp4) по имени `...\Camera\temp_video` -- единственный ролик вне
+# архива. sniff_signature() выше задуман как диагностика analyze-режимов (32 байта, грубые
+# "image/video/archive"), здесь нужен более полный детектор для РЕШЕНИЯ о копировании:
+# контейнеры (MP4/MOV/MKV/AVI/ASF/MPEG-TS/PS/FLV) и аудио, чтобы не принять .m4a/.m4b за видео.
+_SNIFF_HEAD_BYTES = 4096
+# ISO-BMFF (ftyp) бренды HEIF/AVIF -- это ФОТО, не видео, ffprobe для них не нужен.
+_SNIFF_HEIF_BRANDS = frozenset((
+    b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1", b"avif",
+))
+# Бренды аудиоконтейнеров -- тоже без ffprobe (на .m4b/.m4a 2.3 ГБ аудиокниг живой пример).
+_SNIFF_AUDIO_BRANDS = frozenset((b"M4A ", b"M4B ", b"M4P ", b"F4A ", b"F4B "))
+
+
+def _sniff_media_kind(path: str) -> str:
+    """Тип по СОДЕРЖИМОМУ первых байт: "image"/"video"/"audio"/"archive"/"other".
+
+    Вызывается только для файлов, чьё расширение не дало тип (сейчас -- только полностью без
+    расширения, см. classify_source_file_type()/_walk_media_files()). Стоимость -- одно
+    открытие + чтение 4 КБ; ffprobe -- только для ISO-BMFF-кандидатов, чтобы отличить видео
+    от аудио (ftyp есть у обоих), ровно тот же приём, что уже у _dat_has_video_stream().
+    "audio" намеренно НЕ медиа для текущего конвейера (аудио не архивируется), но и НЕ видео.
+    """
+    try:
+        with open(winlong(path), "rb") as f:
+            head = f.read(_SNIFF_HEAD_BYTES)
+    except OSError:
+        return "other"
+    if not head:
+        return "other"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in _SNIFF_HEIF_BRANDS:
+            return "image"
+        if brand in _SNIFF_AUDIO_BRANDS:
+            return "audio"
+        # Прочие ftyp-бренды (isom/mp42/qt/M4V...) бывают и видео, и аудио -- единственный
+        # надёжный различитель -- реальные потоки контейнера.
+        info = ffprobe_json(path)
+        streams = info.get("streams", []) if isinstance(info, dict) else []
+        # 245-4: вложенная обложка (attached_pic=1) -- это всё ещё АУДИО, не видео.
+        if any(s.get("codec_type") == "video" and s.get("width") and s.get("height")
+               and (s.get("disposition") or {}).get("attached_pic", 0) != 1
+               for s in streams):
+            return "video"
+        if any(s.get("codec_type") == "audio" for s in streams):
+            return "audio"
+        return "other"
+    if head[:4] == b"RIFF":
+        if head[8:12] == b"WEBP":
+            return "image"
+        if head[8:12] == b"AVI ":
+            return "video"
+        if head[8:12] == b"WAVE":
+            return "audio"
+    if head[:4] == b"\x1a\x45\xdf\xa3":          # Matroska / WebM
+        return "video"
+    if head[:4] == b"FLV\x01":
+        return "video"
+    if head[:8] == b"\x30\x26\xb2\x75\x8e\x66\xcf\x11":  # ASF / WMV
+        return "video"
+    if head[:4] in (b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"):  # MPEG-PS / MPEG video ES
+        return "video"
+    # MPEG-TS: синхробайт 0x47 в начале и на каждой 188-байтной границе пакета.
+    if len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
+        return "video"
+    # 245-5: M2TS/MTS (AVCHD-камкордеры) -- те же пакеты, но 192 байта с 4-байтным префиксом:
+    # sync на 4/196/388. Расширения .m2ts/.mts поддержаны (VIDEO_EXTS); без этого extensionless
+    # M2TS терялся бы, хотя RULES обещает "MPEG-TS/PS -> video".
+    if (len(head) >= 389 and head[4] == 0x47 and head[196] == 0x47
+            and head[388] == 0x47):
+        return "video"
+    if head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF
+                              and head[1] in (0xFB, 0xF3, 0xF2, 0xF1)):
+        return "audio"                            # MP3 / ADTS AAC
+    if head[:4] in (b"fLaC", b"OggS"):
+        return "audio"
+    for sig, kind in _SIGNATURE_TABLE:
+        if head.startswith(sig):
+            return kind
+    return "other"
 
 
 def _coarse_kind(ftype: str) -> str:
@@ -3771,13 +3895,25 @@ class ArchiveInfo:
 
 def _member_name_is_media_candidate(name: str) -> bool:
     ext = os.path.splitext(name)[1].lstrip(".").lower()
+    if not ext:
+        # 2026-12-03 (245-2): имя без расширения -- возможное медиа, тип проверится по
+        # содержимому ПОСЛЕ распаковки (classify_source_file_type -> _sniff_media_kind).
+        # Иначе zip/7z/rar/tar с единственным extensionless-медиа получал бы archive_no_media
+        # и вообще не распаковывался. Цена -- архивы, где есть файлы без расширения (Makefile,
+        # LICENSE и т.п.), теперь распаковываются целиком; это осознанный размен.
+        return True
     return ext in IMAGE_EXTS or ext in RAW_EXTS or ext in VIDEO_EXTS or ext in ARCHIVE_EXTS
 
 
 def _member_name_is_strict_media(name: str) -> bool:
     """Как _member_name_is_media_candidate(), но БЕЗ ARCHIVE_EXTS -- для точного счётчика
     "найдено медиафайлов N" в объект-строке Фазы 2 (SESSION-HANDOFF.txt, редизайн живого
-    вывода): вложенный архив -- не медиафайл, у него будет своя отдельная строка."""
+    вывода): вложенный архив -- не медиафайл, у него будет своя отдельная строка.
+
+    Член без расширения здесь сознательно НЕ считается (246-2): до распаковки тип неизвестен,
+    и `Makefile`/`LICENSE` дали бы завышенный счётчик. Предварительная строка может показать 0
+    для архива с extensionless-медиа, но сразу после распаковки идёт точное «распаковано,
+    найдено медиафайлов N» -- это и есть сознательно выбранное поведение."""
     ext = os.path.splitext(name)[1].lstrip(".").lower()
     return ext in IMAGE_EXTS or ext in RAW_EXTS or ext in VIDEO_EXTS
 
@@ -4881,6 +5017,10 @@ class SourceWalker:
         # identity даже для пустого словаря.
         self._dvd_unit_registry = dvd_unit_registry if dvd_unit_registry is not None else {}
         self.dvd_units_copied = []   # list of dict(name, dest_path, n_files, total_bytes, fingerprint)
+        # 2026-12-03 (аудит): манифест файлов каждого юнита для dvd_unit_files -- пишется в
+        # _run_impl() только для РЕАЛЬНО докопированных целиком юнитов (dvd_units_confirmed)
+        # и затем сверяется с диском на каждом следующем прогоне.
+        self.dvd_unit_manifests = {}  # fingerprint -> [(rel_path, size, sha256), ...]
         self.dvd_units_skipped_duplicate = []  # list of dict(name, dest_path) -- уже был в архиве
         self._dvd_names_reserved = set()  # имена новых юнитов, уже выбранные в ЭТОМ прогоне
                                            # (см. _unique_dvd_dest_name())
@@ -5362,6 +5502,10 @@ class SourceWalker:
             "name": display_name, "dest_path": dest_dir, "n_files": len(records),
             "total_bytes": total_bytes, "fingerprint": fingerprint,
         })
+        # Манифест пишется в dvd_unit_files только после подтверждённого конца копирования
+        # (см. _run_impl()) -- здесь просто запоминаем, что именно должно появиться на диске.
+        self.dvd_unit_manifests[fingerprint] = [
+            (rel, size, sha) for rel, size, _mtime, _full, sha in records]
         # Живая находка пользователя, 2026-08-09 (дополнение к A/D-буквам после [папка]/
         # [archive]): "[DVD]" -- та же буква, тем же принципом (сразу после "]", один
         # пробел перед текстом), но решение здесь уже известно (volume_label/album посчитаны
@@ -8368,6 +8512,13 @@ def _walk_media_files(root: str, exclude_dirs=None):
                     t = "video"
                 elif e == "raw":
                     t = "raw"
+                elif e == "":
+                    # 2026-12-03: extensionless-медиа, скопированное в архив, ОБЯЗАНО попадать
+                    # в пул дедупа следующего прогона -- иначе файл будет скопирован повторно
+                    # (реальный кейс: семейное видео `temp_video` без расширения).
+                    kind = _sniff_media_kind(p)
+                    if kind in ("image", "video"):
+                        t = kind
             if t in ("image", "raw", "video"):
                 yield p, t
 
@@ -8575,7 +8726,155 @@ def index_archive(cfg: Config, conn, log=print):
     return total_files, total_bytes
 
 
-def _index_archive_dvd_units(cfg: Config, log=print) -> dict:
+def _dvd_unit_dest_check(dest_path, n_files, total_bytes, manifest):
+    """Реально ли юнит лежит в архиве ПРЯМО СЕЙЧАС, а не только записан в реестре.
+
+    Возвращает (ok, disk_files): disk_files -- [(rel_path, size, None), ...] фактического
+    содержимого для записей старых версий (по нему тут же дописывается манифест, чтобы
+    следующий прогон проверял уже по именам, а не по счётчику), иначе None.
+
+    manifest -- [(rel_path, size, sha256), ...] из dvd_unit_files. Есть манифест -- каждый
+    файл по имени+размеру (sha при каждом прогоне не пересчитываем: 34 ГБ VOB -- недопустимая
+    цена; он остаётся в манифесте для будущего --verify-hashes); ЛИШНИЕ файлы в папке не
+    инвалидируют юнит (245-3: Thumbs.db и т.п. не повод копировать диск заново). Нет
+    манифеста -- как минимум не ХВАТАЕТ ли n_files/total_bytes (245-3: только пропажа
+    содержимого, не лишние файлы)."""
+    if not dest_path or not os.path.isdir(winlong(dest_path)):
+        return False, None
+    if manifest:
+        for rel, size, _sha in manifest:
+            p = os.path.join(dest_path, *str(rel).split("/"))
+            try:
+                st = os.stat(winlong(p))
+            except OSError:
+                return False, None
+            if not os.path.isfile(winlong(p)) or st.st_size != size:
+                return False, None
+        return True, None
+    if n_files is None or total_bytes is None:
+        return False, None
+    count = 0
+    total = 0
+    disk_files = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(winlong(dest_path)):
+            for fn in filenames:
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(winlong(p))
+                except OSError:
+                    return False, None
+                count += 1
+                total += st.st_size
+                # os.walk(winlong(dest_path)) отдаёт p с "\\?\"-префиксом, а dest_path --
+                # без него; relpath() на Windows считает это разными mount'ами (ValueError).
+                rel = os.path.relpath(_strip_winlong(p), dest_path).replace("\\", "/")
+                disk_files.append((rel, st.st_size, None))
+    except OSError:
+        return False, None
+    # 245-3: инвалидируем только при НЕХВАТКЕ содержимого; лишний файл (Thumbs.db и т.п.)
+    # юнит не ломает. Точный список имён неизвестен (манифеста старых версий нет) -- это
+    # неизбежно; сразу после успешной проверки манифест дописывается с диска.
+    if count < n_files or total < total_bytes:
+        return False, None
+    return True, disk_files
+
+
+def _persist_dvd_unit_records(conn, records_by_fp) -> None:
+    """Пишет/обновляет записи dvd_units + манифест dvd_unit_files из готового описания.
+
+    records_by_fp -- {fingerprint: {"dest_path", "n_files", "total_bytes",
+    "files": [(rel_path, size, sha256), ...]}}. Используется и при подтверждённом копировании
+    в _run_impl(), и при самовосстановлении реестра по диску (245-1)."""
+    now_iso = datetime.now().isoformat()
+    for fp, info in records_by_fp.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO dvd_units(fingerprint,dest_path,n_files,total_bytes,created_at) "
+            "VALUES (?,?,?,?,?)",
+            (fp, info["dest_path"], info["n_files"], info["total_bytes"], now_iso))
+        conn.execute("DELETE FROM dvd_unit_files WHERE fingerprint = ?", (fp,))
+        files = info.get("files") or ()
+        if files:
+            conn.executemany(
+                "INSERT OR REPLACE INTO dvd_unit_files(fingerprint,rel_path,size,sha256) "
+                "VALUES (?,?,?,?)",
+                [(fp, rel, size, sha) for rel, size, sha in files])
+
+
+def _load_verified_dvd_unit_registry(conn, log=print):
+    """Реестр dvd_units, ПРОВЕРЕННЫЙ по диску. Возвращает (registry, stale, read_ok).
+
+    Это исправление главного дефекта аудита 2026-12-03: запись в БД сама по себе больше не
+    означает "уже в архиве". Устаревшие записи (dest отсутствует/неполон) удаляются из
+    dvd_units и dvd_unit_files прямо здесь -- следующий обход источника увидит юнит как новый
+    и скопирует его заново (append-only, с суффиксом "(2)", если папка частично осталась).
+    stale -- список (fingerprint, dest_path) -- для отчёта "реестр устарел, копирую заново".
+
+    read_ok=False -- реестр прочитать не удалось. Тогда вызывающий обязан НЕ доверять пустому
+    списку и досканировать диск (245-1): иначе транзиентный sqlite-сбой приводил бы к копированию
+    всех DVD источника заново.
+
+    Для записей старых версий без манифеста (проверка по счётчику) при успехе манифест
+    дописывается из фактического содержимого папки -- дальше проверка по именам/размерам."""
+    registry = {}
+    stale = []
+    backfill = {}
+    try:
+        rows = list(conn.execute(
+            "SELECT fingerprint, dest_path, n_files, total_bytes FROM dvd_units"))
+    except sqlite3.Error as e:
+        log(f"ВНИМАНИЕ: не удалось прочитать реестр DVD ({e!r}) — реестр будет восстановлен "
+            f"сканированием архива")
+        return registry, stale, False
+    for fp, dest, n_files, total_bytes in rows:
+        try:
+            manifest = list(conn.execute(
+                "SELECT rel_path, size, sha256 FROM dvd_unit_files WHERE fingerprint = ?",
+                (fp,)))
+        except sqlite3.Error:
+            manifest = []
+        ok, disk_files = _dvd_unit_dest_check(dest, n_files, total_bytes, manifest)
+        if ok:
+            registry[fp] = dest
+            if disk_files is not None:
+                backfill[fp] = disk_files
+        else:
+            stale.append((fp, dest))
+            try:
+                conn.execute("DELETE FROM dvd_units WHERE fingerprint = ?", (fp,))
+                conn.execute("DELETE FROM dvd_unit_files WHERE fingerprint = ?", (fp,))
+            except sqlite3.Error as e:
+                log(f"ВНИМАНИЕ: не удалось удалить устаревшую запись реестра DVD ({e!r})")
+    if stale:
+        # 246-1: «будут скопированы заново» здесь было бы неправдой для папки, которую
+        # переименовали/переместили -- форс-скан найдёт её по fingerprint и пропустит.
+        log(f"DVD-реестр: {len(stale)} записей указывали на отсутствующие/неполные папки — "
+            f"юниты проверяются сканированием архива.")
+        for _fp, dest in stale[:10]:
+            log(f"  устаревшая запись: {dest}")
+        if len(stale) > 10:
+            log(f"  … и ещё {len(stale) - 10}")
+    if backfill:
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO dvd_unit_files(fingerprint,rel_path,size,sha256) "
+                "VALUES (?,?,?,?)",
+                [(fp, rel, size, sha) for fp, files in backfill.items()
+                 for rel, size, sha in files])
+        except sqlite3.Error as e:
+            log(f"ВНИМАНИЕ: не удалось дописать манифест DVD-юнитов ({e!r})")
+    if stale or backfill:
+        try:
+            # Коммит ДО возможного _index_archive_dvd_units(force=True): та функция открывает
+            # ВТОРОЕ соединение к тому же файлу и выполняет SCHEMA (запись) -- незакоммиченный
+            # DELETE/INSERT на этом соединении мог бы дать "database is locked".
+            conn.commit()
+        except sqlite3.Error:
+            pass
+    return registry, stale, True
+
+
+def _index_archive_dvd_units(cfg: Config, log=print, force: bool = False, details=None) -> dict:
     """Накопитель B (находка ревизора): реестр уже архивированных DVD-юнитов (VIDEO_TS)
     строился ТОЛЬКО из таблицы `dvd_units` в archive_cache.db -- а она пишется/читается лишь
     при archive_hash_cache=True. При выключенном кэше (явный опт-аут пользователя) ИЛИ
@@ -8605,9 +8904,19 @@ def _index_archive_dvd_units(cfg: Config, log=print) -> dict:
     Проверяем содержимое таблицы, НЕ факт существования файла: index_archive() чуть выше по
     Фазе 1 уже мог пересоздать пустой archive_cache.db (открывает соединение при
     archive_hash_cache=True), так что "файл есть" ещё не значит "реестр DVD жив".
+
+    force=True (2026-12-03, аудит): обход ВСЕГДА, даже если таблица непуста. Вызывается, когда
+    _load_verified_dvd_unit_registry() только что выбросила устаревшие записи -- если на диске
+    остались ВАЛИДНЫЕ юниты, реестр не должен опираться только на оставшиеся строки БД.
+
+    details (245-1): необязательный dict, заполняется {fingerprint: {"dest_path", "n_files",
+    "total_bytes", "files"}} -- вызывающий код персистит находки в dvd_units/dvd_unit_files,
+    иначе перемещённый/переименованный юнит находился бы сканом только в памяти и на
+    следующем прогоне копировался заново (а при опустевшей таблице скан SHA повторялся бы
+    каждый прогон).
     """
     cache_db = archive_cache_db_path(cfg.target)
-    if os.path.isfile(winlong(cache_db)):  # только читаем -- не создаём файл при cache=False
+    if not force and os.path.isfile(winlong(cache_db)):  # только читаем -- не создаём при cache=False
         try:
             _c = connect(cache_db)
             try:
@@ -8639,7 +8948,15 @@ def _index_archive_dvd_units(cfg: Config, log=print) -> dict:
             records = _dvd_unit_file_records(stripped, progress_cb=_pause_cb)
             if not records:
                 continue
-            found[_dvd_unit_fingerprint(records)] = stripped
+            fp = _dvd_unit_fingerprint(records)
+            found[fp] = stripped
+            if details is not None:
+                details[fp] = {
+                    "dest_path": stripped,
+                    "n_files": len(records),
+                    "total_bytes": sum(size for _rel, size, _m, _f, _s in records),
+                    "files": [(rel, size, sha) for rel, size, _m, _f, sha in records],
+                }
     if found:
         log(f"Фаза 1: DVD-юнитов в архиве вне кэша реестра — {len(found)}")
     return found
@@ -11100,7 +11417,24 @@ def _run_impl(cfg: Config, log=print, shared_pool=None, print_summary=True):
         try:
             index_archive(cfg, conn, log=log)
             if not cfg.suppress_logs:  # реальная сборка/--dry-run; у «Пробного прогона» свой цикл
-                _archive_dvd_units = _index_archive_dvd_units(cfg, log=log)
+                _scan_details = {}
+                _archive_dvd_units = _index_archive_dvd_units(
+                    cfg, log=log, details=_scan_details)
+                # 245-1: юниты, найденные сканом при пустой/отсутствующей таблице, надо
+                # персистить -- иначе при опустевшей таблице SHA всех VOB пересчитывался бы
+                # каждый прогон (и находка после перемещения папки жила бы только в памяти).
+                # dry-run/выключенный кэш -- не пишем (гарантия "не трогаем TARGET").
+                if _scan_details and cfg.archive_hash_cache and not cfg.dry_run:
+                    try:
+                        _pc = connect(archive_cache_db_path(cfg.target))
+                        try:
+                            _persist_dvd_unit_records(_pc, _scan_details)
+                            _pc.commit()
+                        finally:
+                            _pc.close()
+                    except sqlite3.Error as e:
+                        log(f"ВНИМАНИЕ: не удалось восстановить реестр DVD по диску ({e!r}) — "
+                            f"не фатально, повторное копирование возможно на следующем прогоне")
         except KeyboardInterrupt:
             _interrupted_during_phase1 = True
         pool = build_pool_from_archive_table(conn)  # по уже проиндексированному (частично на отмене)
@@ -11176,9 +11510,46 @@ def _run_impl(cfg: Config, log=print, shared_pool=None, print_summary=True):
     #   * интерактивный [2] "Пробный прогон" (suppress_logs=True) и CLI `analyze`
     #     (run_analyze(), свой цикл) -- реестр DVD не читают вообще, превью всегда "новый".
     dvd_unit_registry = {}
+    stale_dvd_unit_rows = []
     if st.archive_cache_on and st.cache_conn is not None:
-        for fp, dest in st.cache_conn.execute("SELECT fingerprint, dest_path FROM dvd_units"):
-            dvd_unit_registry[fp] = dest
+        # 2026-12-03 (аудит): запись в реестре -- НЕ доказательство наличия юнита в архиве.
+        # Пользователь может вручную удалить папку/файлы; без проверки диск пропускался как
+        # "уже в архиве" (реальный случай: 8 записей вели на несуществующие ByDate-папки,
+        # ~34 ГБ видео не копировалось). Проверяем каждый юнит по манифесту/размерам на диске.
+        dvd_unit_registry, stale_dvd_unit_rows, _registry_read_ok = \
+            _load_verified_dvd_unit_registry(st.cache_conn, log=log)
+        _stale_fps = {fp for fp, _dest in stale_dvd_unit_rows}
+        _scan_details = {}
+        if stale_dvd_unit_rows or not _registry_read_ok:
+            # _index_archive_dvd_units() в Фазе 1 мог ранне-вернуть {}: таблица тогда была
+            # непуста. После удаления устаревших строк на диске могут быть ВАЛИДНЫЕ юниты,
+            # которых в таблице нет (перемещение/переименование папки), -- досканируем явно.
+            # 245-1: найденное ПЕРСИСТИМ обратно в реестр, иначе следующий прогон снова не
+            # увидит юнит (таблица непуста -> ранний return) и скопирует диск заново.
+            for fp, dest in _index_archive_dvd_units(
+                    cfg, log=log, force=True, details=_scan_details).items():
+                dvd_unit_registry.setdefault(fp, dest)
+            if _scan_details:
+                try:
+                    _persist_dvd_unit_records(st.cache_conn, _scan_details)
+                    st.cache_conn.commit()  # переживёт крах/жёсткий выход
+                except sqlite3.Error as e:
+                    log(f"ВНИМАНИЕ: не удалось восстановить реестр DVD по диску ({e!r}) — "
+                        f"не фатально, повторное копирование возможно на следующем прогоне")
+        # 246-1: устаревшая запись, чей fingerprint нашёлся сканом на диске (папку
+        # переименовали/переместили) -- реестр восстановлен, юнит НЕ будет копироваться.
+        # Отдельный счётчик от действительно отсутствующих, иначе summary врал бы
+        # «НЕ заархивированы / скопированы заново» в self-heal-сценарии.
+        _repaired_fps = _stale_fps & set(_scan_details)
+        _still_stale = [row for row in stale_dvd_unit_rows if row[0] not in _repaired_fps]
+        if _repaired_fps:
+            stats["dvd_units_repaired_registry"] = [
+                {"dest_path": _scan_details[fp]["dest_path"]} for fp in _repaired_fps]
+            log(f"DVD-реестр: {len(_repaired_fps)} записей восстановлены сканированием диска "
+                f"(юнит найден на диске) — повторное копирование не требуется.")
+        if _still_stale:
+            stats["dvd_units_stale_registry"] = [
+                {"dest_path": dest} for _fp, dest in _still_stale]
     # Накопитель B: DVD-юниты, найденные на диске в Фазе 1 (кэш реестра пуст/неполон) --
     # setdefault, запись из `dvd_units` приоритетна (тот же dest_path, но канонический).
     for fp, dest in _archive_dvd_units.items():
@@ -11534,13 +11905,17 @@ def _run_impl(cfg: Config, log=print, shared_pool=None, print_summary=True):
         stats["dvd_units_copied"] = dvd_units_confirmed
         stats["dvd_units_skipped_duplicate"] = list(walker.dvd_units_skipped_duplicate)
         if st.archive_cache_on and st.cache_conn is not None and dvd_units_confirmed:
-            now_iso = datetime.now().isoformat()
-            st.cache_conn.executemany(
-                "INSERT OR REPLACE INTO dvd_units(fingerprint,dest_path,n_files,total_bytes,created_at) "
-                "VALUES (?,?,?,?,?)",
-                [(u["fingerprint"], u["dest_path"], u["n_files"], u["total_bytes"], now_iso)
-                 for u in dvd_units_confirmed],
-            )
+            # 2026-12-03 (аудит): реестр + манифест файлов юнита -- по манифесту следующий
+            # прогон проверит, что юнит реально лежит в архиве (см. _dvd_unit_dest_check()).
+            # Регистр/удаление старых строк манифеста -- внутри _persist_dvd_unit_records().
+            _persist_dvd_unit_records(st.cache_conn, {
+                u["fingerprint"]: {
+                    "dest_path": u["dest_path"],
+                    "n_files": u["n_files"],
+                    "total_bytes": u["total_bytes"],
+                    "files": walker.dvd_unit_manifests.get(u["fingerprint"], ()),
+                }
+                for u in dvd_units_confirmed})
         # REVIEW-HANDOFF.md, Раунд 72 [ЗАМЕЧАНИЕ]: побочный эффект фикса Раунда 71 выше --
         # частично скопированный юнит НЕ регистрируется в БД (верно), но его недокопированная
         # папка оставалась на диске НАВСЕГДА, ничем не помеченная -- следующий прогон видит
@@ -11727,6 +12102,20 @@ def _run_impl(cfg: Config, log=print, shared_pool=None, print_summary=True):
         summary_lines.append("ОСТАНОВЛЕНО: недостаточно места на TARGET. Освободите место и запустите снова.\n")
     if st.interrupted:
         summary_lines.append("ПРЕРВАНО: работа остановлена пользователем (Ctrl+C).\n")
+    _repaired_reg = stats.get("dvd_units_repaired_registry") or []
+    if _repaired_reg:
+        # 246-1: папку переместили/переименовали -- реестр восстановлен по диску, диск
+        # НЕ копировался; отдельная строка вместо ложного «НЕ заархивированы».
+        summary_lines.append(
+            f"DVD-реестр: {len(_repaired_reg)} записей восстановлены сканированием архива "
+            f"(юнит найден на диске) — повторно не копировались.\n")
+    _stale_reg = stats.get("dvd_units_stale_registry") or []
+    if _stale_reg:
+        # 2026-12-03 (аудит): честная строка вместо прежнего молчаливого "уже в архиве".
+        summary_lines.append(
+            f"DVD-реестр: {len(_stale_reg)} записей указывали на отсутствующие/неполные "
+            f"папки — такие диски считаются НЕ заархивированными (при доступном источнике "
+            f"они скопированы заново).\n")
     summary_lines.append(build_final_summary(stats, walker, unreadable_count, pool, processed_count))
     summary_text = "".join(summary_lines)
     run_logs.write_summary(summary_text)
@@ -11853,9 +12242,11 @@ DEFAULT_CONFIG_YAML_TEMPLATE = """\
                                 # целиком -- по датам, без поиска альбомов вообще", если SOURCE
                                 # указывает на этот диск -- например ["D:"] раскладывает ЛЮБОЙ
                                 # SOURCE на диске D: по датам без переименования и без
-                                # перечисления папок верхнего уровня. КАВЫЧКИ ОБЯЗАТЕЛЬНЫ: без
-                                # них YAML прочитает D: как пару ключ:значение, элемент будет
-                                # отброшен, и настройка молча не сработает. Реальная папка не
+                                # перечисления папок верхнего уровня. КАВЫЧКИ РЕКОМЕНДУЮТСЯ: без
+                                # них YAML прочитает D: как пару ключ:значение; наш загрузчик
+                                # понимает и эту форму (восстановит "D:"), но для других
+                                # YAML-инструментов это будет именно пара ключ:значение.
+                                # Реальная папка не
                                 # может называться буквально "D:" (двоеточие запрещено Windows
                                 # в имени файла/папки), коллизия с папкой "D" исключена.
 # dump_segment_prefixes: [whatsapp, telegram]
